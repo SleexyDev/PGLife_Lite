@@ -8,7 +8,27 @@ data class ApiEnvelope<T>(
     val message: String? = null,
     val data: T? = null,
 ) {
-    fun requireData(): T = data ?: error(message ?: msg ?: "接口未返回 data")
+    fun isSuccess(): Boolean = isSuccessCode(code)
+
+    fun errorMessageOrNull(): String? =
+        message?.takeIf { it.isNotBlank() } ?: msg?.takeIf { it.isNotBlank() }
+
+    fun throwIfFailed() {
+        if (!isSuccess()) {
+            error(errorMessageOrNull() ?: "请求失败")
+        }
+    }
+
+    fun requireData(): T {
+        throwIfFailed()
+        data?.let { return it }
+        val fallbackError = if (code == null) errorMessageOrNull() else null
+        error(fallbackError ?: "接口未返回 data")
+    }
+
+    companion object {
+        fun isSuccessCode(code: Int?): Boolean = code == null || code == 0 || code == 200
+    }
 }
 
 data class EmptyData(
@@ -23,6 +43,9 @@ data class DeviceItem(
     val goodsId: String? = null,
     val goodsName: String = "",
     val id: String? = null,
+    val categoryName: String? = null,
+    val deviceType: String? = null,
+    val originalGoodsName: String? = null,
 )
 
 data class BalanceData(

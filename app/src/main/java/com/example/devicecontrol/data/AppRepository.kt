@@ -1,6 +1,8 @@
 package com.example.devicecontrol.data
 
 import android.net.Uri
+import kotlinx.coroutines.async
+import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.delay
 import okhttp3.OkHttpClient
 import okhttp3.ResponseBody
@@ -12,44 +14,57 @@ import com.squareup.moshi.Moshi
 import com.squareup.moshi.kotlin.reflect.KotlinJsonAdapterFactory
 import java.util.concurrent.TimeUnit
 
-class AppRepository(
-    private val tokenStore: TokenStore,
-    private val orderHistoryStore: OrderHistoryStore,
-    private val savedDeviceStore: SavedDeviceStore,
+class AppRepository internal constructor(
+    private val readTokenValue: () -> String?,
+    private val saveTokenValue: (String) -> Unit,
+    private val readPhoneValue: () -> String?,
+    private val savePhoneValue: (String) -> Unit,
+    private val listOrderHistory: () -> List<OrderHistoryItem>,
+    private val addOrderHistory: (OrderHistoryItem) -> Unit,
+    private val listSavedDevices: () -> List<SavedDevice>,
+    private val upsertSavedDevice: (SavedDevice) -> Unit,
+    private val removeSavedDeviceById: (String) -> Unit,
+    private val api: DeviceApi,
+    private val readCustomNames: () -> Map<String, String> = { emptyMap() },
+    private val saveCustomNameValue: (String, String) -> Unit = { _, _ -> },
 ) {
-    private val api: DeviceApi
+    constructor(
+        tokenStore: TokenStore,
+        orderHistoryStore: OrderHistoryStore,
+        savedDeviceStore: SavedDeviceStore,
+    ) : this(
+        readTokenValue = tokenStore::readToken,
+        saveTokenValue = tokenStore::saveToken,
+        readPhoneValue = tokenStore::readPhone,
+        savePhoneValue = tokenStore::savePhone,
+        listOrderHistory = orderHistoryStore::list,
+        addOrderHistory = orderHistoryStore::add,
+        listSavedDevices = savedDeviceStore::list,
+        upsertSavedDevice = savedDeviceStore::upsert,
+        removeSavedDeviceById = savedDeviceStore::remove,
+        api = createApi(ApiConfig.BASE_URL, createDefaultClient(tokenStore::readToken)),
+        readCustomNames = savedDeviceStore::customNames,
+        saveCustomNameValue = savedDeviceStore::saveCustomName,
+    )
 
-    init {
-        val client = OkHttpClient.Builder()
-            .connectTimeout(20, TimeUnit.SECONDS)
-            .readTimeout(20, TimeUnit.SECONDS)
-            .writeTimeout(20, TimeUnit.SECONDS)
-            .addInterceptor(HeaderInterceptor { tokenStore.readToken() })
-            .build()
-        val moshi = Moshi.Builder()
-            .add(EmptyDataJsonAdapter())
-            .add(LenientStringJsonAdapter())
-            .add(KotlinJsonAdapterFactory())
-            .build()
+    fun localToken(): String? = readTokenValue()
 
-        api = Retrofit.Builder()
-            .baseUrl(ApiConfig.BASE_URL)
-            .client(client)
-            .addConverterFactory(MoshiConverterFactory.create(moshi))
-            .build()
-            .create(DeviceApi::class.java)
+    fun localPhone(): String? = readPhoneValue()
+
+    fun orderHistory(): List<OrderHistoryItem> = listOrderHistory()
+
+    fun savedDevices(): List<SavedDevice> = listSavedDevices()
+
+    fun customDeviceNames(): Map<String, String> = readCustomNames()
+
+    fun renameDevice(goodsId: String, newName: String) {
+        val trimmed = newName.trim()
+        if (goodsId.isBlank() || trimmed.isBlank()) return
+        saveCustomNameValue(goodsId, trimmed)
     }
 
-    fun localToken(): String? = tokenStore.readToken()
-
-    fun localPhone(): String? = tokenStore.readPhone()
-
-    fun orderHistory(): List<OrderHistoryItem> = orderHistoryStore.list()
-
-    fun savedDevices(): List<SavedDevice> = savedDeviceStore.list()
-
     fun removeSavedDevice(goodsId: String) {
-        savedDeviceStore.remove(goodsId)
+        removeSavedDeviceById(goodsId)
     }
 
     suspend fun sendCode(phone: String) {
@@ -59,8 +74,8 @@ class AppRepository(
     suspend fun login(phone: String, code: String): String {
         val token = api.login(phone = phone, verify = code).requireData().token
             ?: error("登录成功但未返回 token")
-        tokenStore.saveToken(token)
-        tokenStore.savePhone(phone)
+        saveTokenValue(token)
+        savePhoneValue(phone)
         return token
     }
 
@@ -71,7 +86,10 @@ class AppRepository(
 
     suspend fun latestDevices(): List<DeviceItem> {
         val token = requireToken()
-        return api.getLatestUsed(token = token).requireData()
+        return api.getLatestUsed(token = token)
+            .also { it.throwIfFailed() }
+            .data
+            .orEmpty()
     }
 
     suspend fun unlockDevice(
@@ -82,7 +100,12 @@ class AppRepository(
         val goodsId = device.goodsId ?: device.id ?: error("设备缺少 goodsId")
 
         onStep("正在获取 SKU")
-        val skuId = api.goodsid2sku(goodsId = goodsId, token = token).requireData().firstOrNull()?.skuId
+        val skuId = api.goodsid2sku(goodsId = goodsId, token = token)
+            .also { it.throwIfFailed() }
+            .data
+            .orEmpty()
+            .firstOrNull()
+            ?.skuId
             ?: error("未获取到 skuId")
 
         onStep("正在获取 IMEI")
@@ -142,7 +165,7 @@ class AppRepository(
             otherPromotions = otherPromotions,
             completedAt = System.currentTimeMillis(),
         )
-        orderHistoryStore.add(
+        addOrderHistory(
             OrderHistoryItem(
                 orderNo = result.orderNo,
                 orderId = result.orderId,
@@ -227,20 +250,23 @@ class AppRepository(
             fallbackName = resolvedName,
             fallbackImei = resolvedImei,
         )
+        val serverName = enriched.name.ifBlank { "未命名设备" }
+        val customName = readCustomNames()[finalGoodsId]?.takeIf { it.isNotBlank() }
 
         val saved = SavedDevice(
             goodsId = finalGoodsId,
             id = resolvedId ?: finalGoodsId,
-            goodsName = enriched.name.ifBlank { "未命名设备" },
+            goodsName = customName ?: serverName,
+            originalGoodsName = serverName,
             rawUrl = parsed.trimmedRaw.takeIf { it.isNotBlank() },
             sn = parsed.sn ?: parsed.imeiParam,
             imei = enriched.imei,
             skuIds = enriched.skuIds,
-            deviceType = deviceType,
-            categoryName = categoryName,
+            deviceType = deviceType ?: enriched.deviceType,
+            categoryName = categoryName ?: enriched.categoryName,
             savedAt = System.currentTimeMillis(),
         )
-        savedDeviceStore.upsert(saved)
+        upsertSavedDevice(saved)
         return saved
     }
 
@@ -252,35 +278,46 @@ class AppRepository(
         existing: SavedDevice?,
     ): SavedDevice {
         val goodsId = device.goodsId ?: device.id ?: error("设备缺少 goodsId")
-        val token = tokenStore.readToken()?.takeIf { it.isNotBlank() }
+        val customName = readCustomNames()[goodsId]?.takeIf { it.isNotBlank() }
+        val token = readTokenValue()?.takeIf { it.isNotBlank() }
         if (token == null) {
             return existing ?: SavedDevice(
                 goodsId = goodsId,
                 id = device.id ?: goodsId,
-                goodsName = device.goodsName,
+                goodsName = customName ?: device.goodsName,
+                originalGoodsName = device.originalGoodsName ?: device.goodsName.takeIf { it.isNotBlank() },
+                categoryName = device.categoryName,
+                deviceType = device.deviceType,
             )
         }
 
+        val fallbackOriginal = existing?.originalGoodsName
+            ?: device.originalGoodsName
+            ?: existing?.goodsName?.takeIf { it.isNotBlank() && customName == null }
+            ?: device.goodsName
         val enriched = fetchDetailsInternal(
             goodsId = goodsId,
             token = token,
-            fallbackName = existing?.goodsName?.ifBlank { device.goodsName } ?: device.goodsName,
+            fallbackName = fallbackOriginal,
             fallbackImei = existing?.imei,
         )
+        val resolvedOriginal = enriched.name.takeIf { it.isNotBlank() }
+            ?: fallbackOriginal.takeIf { it.isNotBlank() }
         val merged = SavedDevice(
             goodsId = goodsId,
             id = existing?.id ?: device.id ?: goodsId,
-            goodsName = enriched.name.ifBlank { device.goodsName.ifBlank { "未命名设备" } },
+            goodsName = customName ?: resolvedOriginal ?: "未命名设备",
+            originalGoodsName = resolvedOriginal,
             rawUrl = existing?.rawUrl,
             sn = existing?.sn ?: enriched.imei,
             imei = enriched.imei,
             skuIds = enriched.skuIds.ifEmpty { existing?.skuIds.orEmpty() },
-            deviceType = existing?.deviceType,
-            categoryName = existing?.categoryName,
+            deviceType = existing?.deviceType ?: enriched.deviceType ?: device.deviceType,
+            categoryName = existing?.categoryName ?: enriched.categoryName ?: device.categoryName,
             savedAt = existing?.savedAt ?: System.currentTimeMillis(),
         )
         if (existing != null) {
-            savedDeviceStore.upsert(merged)
+            upsertSavedDevice(merged)
         }
         return merged
     }
@@ -289,6 +326,8 @@ class AppRepository(
         val name: String,
         val imei: String?,
         val skuIds: List<String>,
+        val categoryName: String?,
+        val deviceType: String?,
     )
 
     private suspend fun fetchDetailsInternal(
@@ -296,22 +335,34 @@ class AppRepository(
         token: String,
         fallbackName: String,
         fallbackImei: String?,
-    ): EnrichedDetails {
-        val detailObj = readRawJson { api.getNormalDetailsRaw(goodsId = goodsId, token = token) }.data
-        val imei = detailObj?.optString("imei")?.takeIf { it.isNotBlank() } ?: fallbackImei
-        val detailName = detailObj?.let { obj ->
-            listOf("goodsName", "name", "deviceName")
-                .firstNotNullOfOrNull { key -> obj.optString(key).takeIf { it.isNotBlank() } }
+    ): EnrichedDetails = coroutineScope {
+        val detailDeferred = async {
+            readRawJson { api.getNormalDetailsRaw(goodsId = goodsId, token = token) }.data
         }
-        val skuIds = runCatching {
-            api.goodsid2sku(goodsId = goodsId, token = token).requireData()
-                .mapNotNull { it.skuId?.takeIf(String::isNotBlank) }
-        }.getOrDefault(emptyList())
+        val skuDeferred = async {
+            runCatching {
+                api.goodsid2sku(goodsId = goodsId, token = token)
+                    .also { it.throwIfFailed() }
+                    .data
+                    .orEmpty()
+                    .mapNotNull { it.skuId?.takeIf(String::isNotBlank) }
+            }.getOrDefault(emptyList())
+        }
+        val detailObj = detailDeferred.await()
+        val imei = nonNullJsonString(detailObj, "imei") ?: fallbackImei
+        val detailName = listOf("goodsName", "name", "deviceName")
+            .firstNotNullOfOrNull { key -> nonNullJsonString(detailObj, key) }
+        val detailCategory = listOf("categoryName", "category")
+            .firstNotNullOfOrNull { key -> nonNullJsonString(detailObj, key) }
+        val detailType = listOf("type", "deviceType")
+            .firstNotNullOfOrNull { key -> nonNullJsonString(detailObj, key) }
 
-        return EnrichedDetails(
+        EnrichedDetails(
             name = detailName ?: fallbackName,
             imei = imei,
-            skuIds = skuIds,
+            skuIds = skuDeferred.await(),
+            categoryName = detailCategory,
+            deviceType = detailType,
         )
     }
 
@@ -327,14 +378,25 @@ class AppRepository(
             val response = call()
             val raw = (if (response.isSuccessful) response.body()?.string() else response.errorBody()?.string()).orEmpty()
             val json = runCatching { JSONObject(raw) }.getOrNull()
-            val dataObj = json?.optJSONObject("data")
-            val msg = json?.optString("message")?.takeIf { it.isNotBlank() }
-                ?: json?.optString("msg")?.takeIf { it.isNotBlank() }
-                ?: if (!response.isSuccessful) "请求失败 (HTTP ${response.code()})" else null
+            val code = if (json != null && !json.isNull("code")) {
+                json.opt("code")?.toString()?.trim()?.toIntOrNull()
+            } else {
+                null
+            }
+            val succeeded = response.isSuccessful && ApiEnvelope.isSuccessCode(code)
+            val dataObj = if (succeeded) json?.optJSONObject("data") else null
+            val msg = nonNullJsonString(json, "message")
+                ?: nonNullJsonString(json, "msg")
+                ?: if (!succeeded) "请求失败 (HTTP ${response.code()})" else null
             RawJsonResult(data = dataObj, errorMessage = msg)
         }.getOrElse { error ->
             RawJsonResult(data = null, errorMessage = error.message ?: "网络请求失败")
         }
+    }
+
+    private fun nonNullJsonString(json: JSONObject?, key: String): String? {
+        if (json == null || json.isNull(key)) return null
+        return json.optString(key, "").takeIf { it.isNotBlank() }
     }
 
     private fun parseQrParameters(rawText: String): ParsedQrParams {
@@ -374,17 +436,36 @@ class AppRepository(
         val queryGoodsId: String?,
     )
 
-    private fun requireToken(): String = tokenStore.readToken()?.takeIf { it.isNotBlank() }
+    private fun requireToken(): String = readTokenValue()?.takeIf { it.isNotBlank() }
         ?: error("请先登录")
 
-    private fun ApiEnvelope<*>.throwIfFailed() {
-        if (code != null && code != 0 && code != 200) {
-            error(message ?: msg ?: "请求失败")
-        }
-    }
-
-    private companion object {
+    internal companion object {
         const val PROMOTIONS =
             """[{"assetId":"0","oldPromotionId":"","orgId":"0","promotionId":"0","promotionType":"-6"},{"assetId":"0","oldPromotionId":"","orgId":"0","promotionId":"0","promotionType":"-7"},{"assetId":"0","oldPromotionId":"0","orgId":"0","promotionId":"0","promotionType":"8"}]"""
+
+        fun createMoshi(): Moshi = Moshi.Builder()
+            .add(ApiEnvelopeJsonAdapterFactory())
+            .add(LenientListJsonAdapterFactory())
+            .add(EmptyDataJsonAdapter())
+            .add(LenientStringJsonAdapter())
+            .add(KotlinJsonAdapterFactory())
+            .build()
+
+        fun createDefaultClient(tokenProvider: () -> String?): OkHttpClient = OkHttpClient.Builder()
+            .connectTimeout(20, TimeUnit.SECONDS)
+            .readTimeout(20, TimeUnit.SECONDS)
+            .writeTimeout(20, TimeUnit.SECONDS)
+            .addInterceptor(HeaderInterceptor(tokenProvider))
+            .build()
+
+        fun createApi(
+            baseUrl: String,
+            client: OkHttpClient,
+        ): DeviceApi = Retrofit.Builder()
+            .baseUrl(baseUrl)
+            .client(client)
+            .addConverterFactory(MoshiConverterFactory.create(createMoshi()))
+            .build()
+            .create(DeviceApi::class.java)
     }
 }

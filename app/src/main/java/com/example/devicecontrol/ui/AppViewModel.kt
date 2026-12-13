@@ -6,8 +6,8 @@ import androidx.lifecycle.viewModelScope
 import com.example.devicecontrol.data.AppRepository
 import com.example.devicecontrol.data.BalanceData
 import com.example.devicecontrol.data.DeviceItem
-import com.example.devicecontrol.data.SavedDevice
 import com.example.devicecontrol.data.OrderHistoryItem
+import com.example.devicecontrol.data.SavedDevice
 import com.example.devicecontrol.data.UnlockResult
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
@@ -29,6 +29,7 @@ data class AppUiState(
     val loadingDevices: Boolean = false,
     val loadingBalance: Boolean = false,
     val unlocking: Boolean = false,
+    val unlockingDeviceKey: String? = null,
     val devices: List<DeviceItem> = emptyList(),
     val balance: BalanceData? = null,
     val orderHistory: List<OrderHistoryItem> = emptyList(),
@@ -43,6 +44,8 @@ data class AppUiState(
     val deviceDetailsMap: Map<String, SavedDevice> = emptyMap(),
     val deviceDetailDialog: SavedDevice? = null,
     val loadingDeviceDetail: Boolean = false,
+    val loadingDetailDeviceKey: String? = null,
+    val editingNameDevice: DeviceItem? = null,
     val pendingRemoveDevice: DeviceItem? = null,
     val toastMessage: String? = null,
     val errorMessage: String? = null,
@@ -54,13 +57,19 @@ class AppViewModel(
     private var sendCodeCooldownJob: Job? = null
     private var serverDevices: List<DeviceItem> = emptyList()
     private val initialSaved = repository.savedDevices()
+    private val initialDetails = initialSaved.associateBy { it.goodsId }
     private val _state = MutableStateFlow(
         AppUiState(
             hasToken = repository.localToken() != null,
             phone = repository.localPhone().orEmpty(),
-            devices = buildMergedDevices(initialSaved, emptyList()),
+            devices = buildMergedDevices(
+                saved = initialSaved,
+                remote = emptyList(),
+                customNames = repository.customDeviceNames(),
+                detailsMap = initialDetails,
+            ),
             savedDeviceIds = initialSaved.map { it.goodsId }.toSet(),
-            deviceDetailsMap = initialSaved.associateBy { it.goodsId },
+            deviceDetailsMap = initialDetails,
             orderHistory = repository.orderHistory(),
         ),
     )
@@ -149,12 +158,12 @@ class AppViewModel(
         }.onSuccess { devices ->
             serverDevices = devices
             val saved = repository.savedDevices()
-            val merged = buildMergedDevices(saved, devices)
             _state.update {
+                val mergedDetails = it.deviceDetailsMap + saved.associateBy { d -> d.goodsId }
                 it.copy(
-                    devices = merged,
+                    devices = rebuildDeviceList(saved, mergedDetails),
                     savedDeviceIds = saved.map { d -> d.goodsId }.toSet(),
-                    deviceDetailsMap = it.deviceDetailsMap + saved.associateBy { d -> d.goodsId },
+                    deviceDetailsMap = mergedDetails,
                     loadingDevices = false,
                 )
             }
@@ -202,23 +211,29 @@ class AppViewModel(
 
     fun onQrScanned(rawText: String) {
         val trimmed = rawText.trim()
-        if (trimmed.isBlank() || state.value.scanningLookup) return
+        if (trimmed.isBlank() || state.value.scanningLookup || state.value.unlocking) return
         _state.update { it.copy(showScanner = false, scanningLookup = true) }
         viewModelScope.launch {
             runCatching {
                 repository.addDeviceFromScan(trimmed, state.value.devices)
             }.onSuccess { saved ->
                 val allSaved = repository.savedDevices()
-                val merged = buildMergedDevices(allSaved, serverDevices)
+                val deviceItem = saved.toDeviceItem()
                 _state.update {
+                    val mergedDetails = it.deviceDetailsMap + allSaved.associateBy { d -> d.goodsId }
                     it.copy(
                         scanningLookup = false,
-                        devices = merged,
+                        pendingUnlockDevice = null,
+                        unlocking = true,
+                        unlockingDeviceKey = deviceKey(deviceItem),
+                        unlockStatus = "准备解锁",
+                        devices = rebuildDeviceList(allSaved, mergedDetails),
                         savedDeviceIds = allSaved.map { d -> d.goodsId }.toSet(),
-                        deviceDetailsMap = it.deviceDetailsMap + allSaved.associateBy { d -> d.goodsId },
+                        deviceDetailsMap = mergedDetails,
                     )
                 }
-                showToast("已添加：${saved.goodsName.ifBlank { saved.goodsId }}")
+                showToast("已添加，正在开启：${saved.goodsName.ifBlank { saved.goodsId }}")
+                performUnlock(deviceItem)
             }.onFailure { err ->
                 _state.update { it.copy(scanningLookup = false) }
                 showError(err.message ?: "扫码添加设备失败")
@@ -227,46 +242,118 @@ class AppViewModel(
     }
 
     fun openDeviceDetails(device: DeviceItem) {
-        val key = device.goodsId ?: device.id
+        val key = deviceKey(device)
         val existing = key?.let { state.value.deviceDetailsMap[it] }
-        val initial = existing ?: SavedDevice(
+        val customName = key?.let { repository.customDeviceNames()[it]?.takeIf(String::isNotBlank) }
+        val initial = existing?.let {
+            if (customName != null) it.copy(goodsName = customName) else it
+        } ?: SavedDevice(
             goodsId = key.orEmpty(),
             id = device.id,
-            goodsName = device.goodsName.ifBlank { "未命名设备" },
+            goodsName = (customName ?: device.goodsName).ifBlank { "未命名设备" },
+            originalGoodsName = device.originalGoodsName ?: device.goodsName.takeIf { it.isNotBlank() },
+            categoryName = device.categoryName,
+            deviceType = device.deviceType,
         )
+        if (!state.value.hasToken || key.isNullOrBlank()) {
+            _state.update {
+                it.copy(
+                    deviceDetailDialog = initial,
+                    loadingDeviceDetail = false,
+                    loadingDetailDeviceKey = null,
+                )
+            }
+            return
+        }
+        if (state.value.loadingDeviceDetail) return
         _state.update {
             it.copy(
-                deviceDetailDialog = initial,
-                loadingDeviceDetail = state.value.hasToken && !key.isNullOrBlank(),
+                loadingDeviceDetail = true,
+                loadingDetailDeviceKey = key,
             )
         }
-        if (!state.value.hasToken || key.isNullOrBlank()) return
         viewModelScope.launch {
             runCatching {
                 repository.fetchDeviceDetails(device, existing)
             }.onSuccess { enriched ->
+                val allSaved = repository.savedDevices()
                 _state.update { current ->
+                    val mergedDetails = current.deviceDetailsMap + (enriched.goodsId to enriched)
                     current.copy(
                         loadingDeviceDetail = false,
-                        deviceDetailsMap = current.deviceDetailsMap + (enriched.goodsId to enriched),
-                        deviceDetailDialog = if (current.deviceDetailDialog?.goodsId == enriched.goodsId) {
-                            enriched
-                        } else {
-                            current.deviceDetailDialog
-                        },
+                        loadingDetailDeviceKey = null,
+                        deviceDetailsMap = mergedDetails,
+                        devices = rebuildDeviceList(allSaved, mergedDetails),
+                        deviceDetailDialog = enriched,
                     )
                 }
             }.onFailure {
-                _state.update { it.copy(loadingDeviceDetail = false) }
+                _state.update { current ->
+                    current.copy(
+                        loadingDeviceDetail = false,
+                        loadingDetailDeviceKey = null,
+                        deviceDetailDialog = initial,
+                    )
+                }
             }
         }
     }
 
     fun dismissDeviceDetail() {
-        _state.update { it.copy(deviceDetailDialog = null, loadingDeviceDetail = false) }
+        _state.update {
+            it.copy(
+                deviceDetailDialog = null,
+                loadingDeviceDetail = false,
+                loadingDetailDeviceKey = null,
+            )
+        }
+    }
+
+    fun requestRenameDevice(device: DeviceItem) {
+        if (state.value.unlocking) return
+        _state.update { it.copy(editingNameDevice = device) }
+    }
+
+    fun dismissRenameDevice() {
+        _state.update { it.copy(editingNameDevice = null) }
+    }
+
+    fun confirmRenameDevice(newName: String) {
+        val device = state.value.editingNameDevice ?: return
+        val trimmed = newName.trim()
+        if (trimmed.isBlank()) {
+            showError("设备名称不能为空")
+            return
+        }
+        val key = deviceKey(device) ?: return
+        repository.renameDevice(key, trimmed)
+        val allSaved = repository.savedDevices()
+        _state.update { current ->
+            val existingDetail = current.deviceDetailsMap[key]
+            val updatedDetails = if (existingDetail != null) {
+                current.deviceDetailsMap + (
+                    key to existingDetail.copy(
+                        goodsName = trimmed,
+                        originalGoodsName = existingDetail.originalGoodsName ?: existingDetail.goodsName,
+                    )
+                    )
+            } else {
+                current.deviceDetailsMap
+            }
+            current.copy(
+                editingNameDevice = null,
+                deviceDetailsMap = updatedDetails,
+                devices = rebuildDeviceList(allSaved, updatedDetails),
+                deviceDetailDialog = current.deviceDetailDialog?.let { dlg ->
+                    if (dlg.goodsId == key) dlg.copy(goodsName = trimmed) else dlg
+                },
+            )
+        }
+        showToast("已更新设备名称")
     }
 
     fun requestRemoveDevice(device: DeviceItem) {
+        if (state.value.unlocking) return
         _state.update { it.copy(pendingRemoveDevice = device) }
     }
 
@@ -277,19 +364,19 @@ class AppViewModel(
     fun confirmRemoveDevice() {
         val device = state.value.pendingRemoveDevice ?: return
         _state.update { it.copy(pendingRemoveDevice = null) }
-        val key = device.goodsId ?: device.id ?: return
+        val key = deviceKey(device) ?: return
         removeSavedDevice(key)
     }
 
     private fun removeSavedDevice(goodsId: String) {
         repository.removeSavedDevice(goodsId)
         val allSaved = repository.savedDevices()
-        val merged = buildMergedDevices(allSaved, serverDevices)
         _state.update { current ->
+            val updatedDetails = current.deviceDetailsMap - goodsId
             current.copy(
-                devices = merged,
+                devices = rebuildDeviceList(allSaved, updatedDetails),
                 savedDeviceIds = allSaved.map { d -> d.goodsId }.toSet(),
-                deviceDetailsMap = current.deviceDetailsMap - goodsId,
+                deviceDetailsMap = updatedDetails,
                 deviceDetailDialog = if (current.deviceDetailDialog?.goodsId == goodsId) null else current.deviceDetailDialog,
             )
         }
@@ -298,8 +385,18 @@ class AppViewModel(
 
     private fun unlock(device: DeviceItem) = viewModelScope.launch {
         if (state.value.unlocking) return@launch
+        _state.update {
+            it.copy(
+                unlocking = true,
+                unlockingDeviceKey = deviceKey(device),
+                unlockStatus = "准备解锁",
+            )
+        }
+        performUnlock(device)
+    }
+
+    private suspend fun performUnlock(device: DeviceItem) {
         runCatching {
-            _state.update { it.copy(unlocking = true, unlockStatus = "准备解锁") }
             repository.unlockDevice(device) { step ->
                 _state.update { it.copy(unlockStatus = step) }
             }
@@ -307,6 +404,7 @@ class AppViewModel(
             _state.update {
                 it.copy(
                     unlocking = false,
+                    unlockingDeviceKey = null,
                     unlockStatus = null,
                     orderDetail = result,
                     orderHistory = repository.orderHistory(),
@@ -315,11 +413,16 @@ class AppViewModel(
             showToast("解锁成功！订单原价：${result.originPrice}，花费小票：${result.ticketCost}")
             refreshBalance()
         }.onFailure {
-            _state.update { it.copy(unlocking = false, unlockStatus = null) }
+            _state.update {
+                it.copy(
+                    unlocking = false,
+                    unlockingDeviceKey = null,
+                    unlockStatus = null,
+                )
+            }
             showError(it.message ?: "解锁失败")
         }
     }
-
 
     fun showCurrentToken() {
         val token = repository.localToken()?.takeIf { it.isNotBlank() }
@@ -329,6 +432,7 @@ class AppViewModel(
     fun dismissCurrentToken() {
         _state.update { it.copy(tokenDialogText = null) }
     }
+
     fun consumeToast() {
         _state.update { it.copy(toastMessage = null) }
     }
@@ -353,6 +457,16 @@ class AppViewModel(
         _state.update { it.copy(orderDetail = item.toUnlockResult(), showOrderHistory = false) }
     }
 
+    private fun rebuildDeviceList(
+        saved: List<SavedDevice>,
+        detailsMap: Map<String, SavedDevice>,
+    ): List<DeviceItem> = buildMergedDevices(
+        saved = saved,
+        remote = serverDevices,
+        customNames = repository.customDeviceNames(),
+        detailsMap = detailsMap,
+    )
+
     private fun showToast(message: String) {
         _state.update { it.copy(toastMessage = message) }
     }
@@ -364,28 +478,48 @@ class AppViewModel(
     private companion object {
         const val SEND_CODE_COOLDOWN_SECONDS = 60
 
+        fun deviceKey(device: DeviceItem): String? =
+            device.goodsId?.takeIf { it.isNotBlank() } ?: device.id?.takeIf { it.isNotBlank() }
+
         fun buildMergedDevices(
             saved: List<SavedDevice>,
             remote: List<DeviceItem>,
+            customNames: Map<String, String> = emptyMap(),
+            detailsMap: Map<String, SavedDevice> = emptyMap(),
         ): List<DeviceItem> {
             val remoteByKey = remote.mapNotNull { item ->
-                val key = item.goodsId ?: item.id
-                if (key.isNullOrBlank()) null else key to item
+                val key = deviceKey(item)
+                if (key == null) null else key to item
             }.toMap()
             val savedKeys = saved.map { it.goodsId }.toSet()
             val savedItems = saved.map { entry ->
-                val fallbackName = remoteByKey[entry.goodsId]?.goodsName.orEmpty()
-                entry.toDeviceItem().let { item ->
-                    if (item.goodsName.isBlank() && fallbackName.isNotBlank()) {
-                        item.copy(goodsName = fallbackName)
-                    } else {
-                        item
-                    }
-                }
+                val remoteItem = remoteByKey[entry.goodsId]
+                val detail = detailsMap[entry.goodsId]
+                val fallbackName = remoteItem?.goodsName.orEmpty()
+                val rawOriginal = entry.originalGoodsName ?: fallbackName.ifBlank { entry.goodsName }
+                val baseName = entry.goodsName.ifBlank { fallbackName }
+                val finalName = customNames[entry.goodsId]?.takeIf { it.isNotBlank() } ?: baseName
+                entry.toDeviceItem().copy(
+                    goodsName = finalName,
+                    originalGoodsName = rawOriginal.takeIf { it.isNotBlank() },
+                    categoryName = entry.categoryName ?: detail?.categoryName ?: remoteItem?.categoryName,
+                    deviceType = entry.deviceType ?: detail?.deviceType ?: remoteItem?.deviceType,
+                )
             }
             val remainingRemote = remote.filter { item ->
-                val key = item.goodsId ?: item.id
+                val key = deviceKey(item)
                 key == null || key !in savedKeys
+            }.map { item ->
+                val key = deviceKey(item)
+                val detail = key?.let { detailsMap[it] }
+                val customName = key?.let { customNames[it]?.takeIf(String::isNotBlank) }
+                val rawOriginal = item.originalGoodsName ?: item.goodsName.ifBlank { detail?.originalGoodsName.orEmpty() }
+                item.copy(
+                    goodsName = customName ?: item.goodsName,
+                    originalGoodsName = rawOriginal.takeIf { it.isNotBlank() },
+                    categoryName = item.categoryName ?: detail?.categoryName,
+                    deviceType = item.deviceType ?: detail?.deviceType,
+                )
             }
             return savedItems + remainingRemote
         }

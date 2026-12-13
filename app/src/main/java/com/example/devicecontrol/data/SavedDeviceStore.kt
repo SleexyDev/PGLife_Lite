@@ -9,6 +9,7 @@ data class SavedDevice(
     val goodsId: String,
     val id: String? = null,
     val goodsName: String = "",
+    val originalGoodsName: String? = null,
     val rawUrl: String? = null,
     val sn: String? = null,
     val imei: String? = null,
@@ -21,18 +22,24 @@ data class SavedDevice(
         goodsId = goodsId,
         goodsName = goodsName,
         id = id ?: goodsId,
+        categoryName = categoryName,
+        deviceType = deviceType,
+        originalGoodsName = originalGoodsName ?: goodsName,
     )
 }
 
 class SavedDeviceStore(context: Context) {
     private val prefs = context.getSharedPreferences("saved_devices", Context.MODE_PRIVATE)
-    private val adapter = Moshi.Builder()
+    private val moshi = Moshi.Builder()
         .add(LenientStringJsonAdapter())
         .add(KotlinJsonAdapterFactory())
         .build()
-        .adapter<List<SavedDevice>>(
-            Types.newParameterizedType(List::class.java, SavedDevice::class.java),
-        )
+    private val adapter = moshi.adapter<List<SavedDevice>>(
+        Types.newParameterizedType(List::class.java, SavedDevice::class.java),
+    )
+    private val customNameAdapter = moshi.adapter<Map<String, String>>(
+        Types.newParameterizedType(Map::class.java, String::class.java, String::class.java),
+    )
 
     fun list(): List<SavedDevice> {
         val raw = prefs.getString(KEY_DEVICES, null) ?: return emptyList()
@@ -49,7 +56,40 @@ class SavedDeviceStore(context: Context) {
         prefs.edit().putString(KEY_DEVICES, adapter.toJson(next)).apply()
     }
 
+    fun customNames(): Map<String, String> {
+        val raw = prefs.getString(KEY_CUSTOM_NAMES, null) ?: return emptyMap()
+        return runCatching { customNameAdapter.fromJson(raw).orEmpty() }.getOrDefault(emptyMap())
+    }
+
+    fun saveCustomName(goodsId: String, newName: String) {
+        val trimmed = newName.trim()
+        if (goodsId.isBlank() || trimmed.isBlank()) return
+        val nextNames = customNames().toMutableMap().apply { put(goodsId, trimmed) }
+        val currentDevices = list()
+        val updatedDevices = if (currentDevices.any { it.goodsId == goodsId }) {
+            currentDevices.map { entry ->
+                if (entry.goodsId == goodsId) {
+                    entry.copy(
+                        goodsName = trimmed,
+                        originalGoodsName = entry.originalGoodsName ?: entry.goodsName,
+                    )
+                } else {
+                    entry
+                }
+            }
+        } else {
+            null
+        }
+        prefs.edit().apply {
+            putString(KEY_CUSTOM_NAMES, customNameAdapter.toJson(nextNames))
+            if (updatedDevices != null) {
+                putString(KEY_DEVICES, adapter.toJson(updatedDevices))
+            }
+        }.apply()
+    }
+
     private companion object {
         const val KEY_DEVICES = "devices"
+        const val KEY_CUSTOM_NAMES = "custom_names"
     }
 }

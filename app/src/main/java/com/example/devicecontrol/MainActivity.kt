@@ -52,6 +52,7 @@ import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.FilledTonalButton
 import androidx.compose.material3.IconButton
+import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.NavigationBar
 import androidx.compose.material3.NavigationBarItem
@@ -94,7 +95,9 @@ import com.example.devicecontrol.data.UnlockResult
 import com.example.devicecontrol.ui.AppViewModel
 import com.example.devicecontrol.ui.AppViewModelFactory
 import com.example.devicecontrol.ui.DeviceTab
+import com.example.devicecontrol.ui.DeviceVisualStyle
 import com.example.devicecontrol.ui.QrScannerDialog
+import com.example.devicecontrol.ui.resolveDeviceVisualStyle
 import com.example.devicecontrol.ui.theme.DeviceControlTheme
 
 private const val PROJECT_URL = "https://github.com/SleexyDev/PGLife_Lite"
@@ -193,9 +196,16 @@ private fun DeviceControlApp(vm: AppViewModel) {
     state.deviceDetailDialog?.let { detail ->
         DeviceDetailDialog(
             detail = detail,
-            loading = state.loadingDeviceDetail,
             onCopyLink = { url -> copyToClipboard(context, url, "已复制设备链接") },
             onDismiss = vm::dismissDeviceDetail,
+        )
+    }
+
+    state.editingNameDevice?.let { device ->
+        RenameDeviceDialog(
+            initialName = device.goodsName,
+            onDismiss = vm::dismissRenameDevice,
+            onConfirm = vm::confirmRenameDevice,
         )
     }
 
@@ -308,9 +318,45 @@ private fun RemoveDeviceConfirmDialog(
 }
 
 @Composable
+private fun RenameDeviceDialog(
+    initialName: String,
+    onDismiss: () -> Unit,
+    onConfirm: (String) -> Unit,
+) {
+    var nameInput by remember(initialName) { mutableStateOf(initialName) }
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        title = { Text("编辑设备名称") },
+        text = {
+            OutlinedTextField(
+                value = nameInput,
+                onValueChange = { nameInput = it },
+                modifier = Modifier.fillMaxWidth(),
+                label = { Text("设备名称") },
+                singleLine = true,
+                shape = RoundedCornerShape(16.dp),
+            )
+        },
+        dismissButton = {
+            TextButton(onClick = onDismiss) {
+                Text("取消")
+            }
+        },
+        confirmButton = {
+            Button(
+                onClick = { onConfirm(nameInput) },
+                enabled = nameInput.isNotBlank(),
+            ) {
+                Text("保存")
+            }
+        },
+        shape = RoundedCornerShape(24.dp),
+    )
+}
+
+@Composable
 private fun DeviceDetailDialog(
     detail: SavedDevice,
-    loading: Boolean,
     onCopyLink: (String) -> Unit,
     onDismiss: () -> Unit,
 ) {
@@ -333,16 +379,9 @@ private fun DeviceDetailDialog(
                 if (!detail.deviceType.isNullOrBlank()) {
                     DetailLine("类型", detail.deviceType)
                 }
-                if (loading) {
-                    Text(
-                        text = "正在同步最新参数…",
-                        style = MaterialTheme.typography.bodySmall,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant,
-                    )
-                }
                 if (!detail.rawUrl.isNullOrBlank()) {
                     Spacer(Modifier.height(4.dp))
-                    Text("设备链接（点击复制）", color = MaterialTheme.colorScheme.onSurfaceVariant, style = MaterialTheme.typography.bodySmall)
+                    Text("设备链接", color = MaterialTheme.colorScheme.onSurfaceVariant, style = MaterialTheme.typography.bodySmall)
                     Surface(
                         onClick = { onCopyLink(detail.rawUrl) },
                         modifier = Modifier.fillMaxWidth(),
@@ -505,14 +544,39 @@ private fun ControlScreen(
             state.loadingDevices && state.devices.isEmpty() -> item { LoadingPanel("正在查询设备") }
             state.devices.isEmpty() -> item { EmptyPanel("暂无可用设备", "点击右上角扫码添加设备，或使用过的设备会显示在这里。") }
             else -> items(state.devices) { device ->
-                val key = device.goodsId ?: device.id
+                val key = device.goodsId?.takeIf { it.isNotBlank() } ?: device.id?.takeIf { it.isNotBlank() }
                 val canRemove = key != null && key in state.savedDeviceIds
+                val isUnlockingThis = state.unlocking && key != null && key == state.unlockingDeviceKey
+                val blockedByOther = state.unlocking && !isUnlockingThis
+                val isLoadingDetailThis = !state.unlocking && key != null && key == state.loadingDetailDeviceKey
+                val detail = key?.let { state.deviceDetailsMap[it] }
+                val visual = resolveDeviceVisualStyle(
+                    device = device,
+                    categoryName = device.categoryName ?: detail?.categoryName,
+                    deviceType = device.deviceType ?: detail?.deviceType,
+                    originalName = device.originalGoodsName ?: detail?.originalGoodsName,
+                )
+                val subtitle = when {
+                    isUnlockingThis -> state.unlockStatus ?: "准备解锁"
+                    blockedByOther -> "请等待其他设备工作完毕"
+                    isLoadingDetailThis -> "正在加载设备信息…"
+                    else -> "点击卡片开始使用"
+                }
                 DeviceCard(
                     name = device.goodsName.ifBlank { "未命名设备" },
-                    status = state.unlockStatus,
-                    enabled = !state.unlocking,
+                    subtitle = subtitle,
+                    visual = visual,
+                    showProgress = isUnlockingThis,
+                    dimmed = blockedByOther,
+                    enabled = !state.unlocking && !state.scanningLookup,
+                    actionsEnabled = !state.unlocking && !state.loadingDeviceDetail,
                     onClick = { vm.requestUnlock(device) },
                     onViewDetails = { vm.openDeviceDetails(device) },
+                    onRename = if (key != null) {
+                        { vm.requestRenameDevice(device) }
+                    } else {
+                        null
+                    },
                     onRemove = if (canRemove) {
                         { vm.requestRemoveDevice(device) }
                     } else {
@@ -735,70 +799,118 @@ private fun PageTitle(title: String, subtitle: String) {
 @Composable
 private fun DeviceCard(
     name: String,
-    status: String?,
+    subtitle: String,
+    visual: DeviceVisualStyle,
+    showProgress: Boolean,
+    dimmed: Boolean,
     enabled: Boolean,
+    actionsEnabled: Boolean,
     onClick: () -> Unit,
     onViewDetails: () -> Unit,
+    onRename: (() -> Unit)?,
     onRemove: (() -> Unit)?,
 ) {
     var menuExpanded by remember { mutableStateOf(false) }
+    val cardShape = RoundedCornerShape(22.dp)
 
     Surface(
         onClick = onClick,
         modifier = Modifier.fillMaxWidth(),
         enabled = enabled,
-        shape = RoundedCornerShape(22.dp),
+        shape = cardShape,
         color = MaterialTheme.colorScheme.surface,
         tonalElevation = 2.dp,
     ) {
-        Row(
-            modifier = Modifier.padding(start = 16.dp, end = 6.dp, top = 16.dp, bottom = 16.dp),
-            verticalAlignment = Alignment.CenterVertically,
+        Box(
+            modifier = Modifier
+                .fillMaxWidth()
+                .clip(cardShape),
         ) {
-            Surface(shape = RoundedCornerShape(16.dp), color = MaterialTheme.colorScheme.primaryContainer) {
-                androidx.compose.material3.Icon(
-                    Icons.Outlined.Home,
-                    contentDescription = null,
-                    modifier = Modifier.padding(12.dp),
-                    tint = MaterialTheme.colorScheme.primary,
-                )
-            }
-            Column(Modifier.weight(1f).padding(start = 14.dp)) {
-                Text(name, style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.SemiBold)
-                Spacer(Modifier.height(4.dp))
-                Text(status ?: "点击卡片开始使用", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
-            }
-            Box {
-                IconButton(onClick = { menuExpanded = true }) {
+            Row(
+                modifier = Modifier.padding(start = 16.dp, end = 6.dp, top = 16.dp, bottom = 16.dp),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Surface(
+                    shape = RoundedCornerShape(16.dp),
+                    color = visual.containerColor.copy(alpha = if (dimmed) 0.5f else 1f),
+                ) {
                     androidx.compose.material3.Icon(
-                        Icons.Outlined.MoreVert,
-                        contentDescription = "更多",
-                        tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                        painter = painterResource(visual.iconRes),
+                        contentDescription = visual.contentDescription,
+                        modifier = Modifier
+                            .padding(12.dp)
+                            .size(24.dp),
+                        tint = visual.iconTint.copy(alpha = if (dimmed) 0.45f else 1f),
                     )
                 }
-                DropdownMenu(
-                    expanded = menuExpanded,
-                    onDismissRequest = { menuExpanded = false },
-                    shape = RoundedCornerShape(16.dp),
-                    containerColor = MaterialTheme.colorScheme.surface,
-                ) {
-                    DropdownMenuItem(
-                        text = { Text("查看详情") },
-                        onClick = {
-                            menuExpanded = false
-                            onViewDetails()
-                        },
+                Column(Modifier.weight(1f).padding(start = 14.dp)) {
+                    Text(
+                        text = name,
+                        style = MaterialTheme.typography.titleMedium,
+                        fontWeight = FontWeight.SemiBold,
+                        color = MaterialTheme.colorScheme.onSurface.copy(alpha = if (dimmed) 0.48f else 1f),
                     )
-                    if (onRemove != null) {
-                        DropdownMenuItem(
-                            text = { Text("移除设备") },
-                            onClick = {
-                                menuExpanded = false
-                                onRemove()
-                            },
+                    Spacer(Modifier.height(4.dp))
+                    Text(
+                        text = subtitle,
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = if (dimmed) 0.65f else 1f),
+                    )
+                }
+                Box {
+                    IconButton(
+                        onClick = { menuExpanded = true },
+                        enabled = actionsEnabled,
+                    ) {
+                        androidx.compose.material3.Icon(
+                            Icons.Outlined.MoreVert,
+                            contentDescription = "更多",
+                            tint = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = if (actionsEnabled) 1f else 0.4f),
                         )
                     }
+                    DropdownMenu(
+                        expanded = menuExpanded,
+                        onDismissRequest = { menuExpanded = false },
+                        shape = RoundedCornerShape(16.dp),
+                        containerColor = MaterialTheme.colorScheme.surface,
+                    ) {
+                        DropdownMenuItem(
+                            text = { Text("查看详情") },
+                            onClick = {
+                                menuExpanded = false
+                                onViewDetails()
+                            },
+                        )
+                        if (onRename != null) {
+                            DropdownMenuItem(
+                                text = { Text("编辑名称") },
+                                onClick = {
+                                    menuExpanded = false
+                                    onRename()
+                                },
+                            )
+                        }
+                        if (onRemove != null) {
+                            DropdownMenuItem(
+                                text = { Text("移除设备") },
+                                onClick = {
+                                    menuExpanded = false
+                                    onRemove()
+                                },
+                            )
+                        }
+                    }
                 }
+            }
+            if (showProgress) {
+                LinearProgressIndicator(
+                    modifier = Modifier
+                        .align(Alignment.BottomCenter)
+                        .fillMaxWidth()
+                        .height(3.5.dp),
+                    color = visual.iconTint,
+                    trackColor = visual.iconTint.copy(alpha = 0.16f),
+                )
             }
         }
     }
